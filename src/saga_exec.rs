@@ -469,7 +469,14 @@ impl<UserType: SagaType> SagaExecutor<UserType> {
         // saga or subsaga.  This is used for quickly finding each node's saga
         // parameters and also when building ancestor trees for skipping over
         // entire subsagas.
-        let nodes_sorted = toposort(&graph, None).expect("saga DAG had cycles");
+        let nodes_sorted = toposort(&graph, None).map_err(|cycle| {
+            anyhow!(
+                "invalid DAG for saga [name: {:?} id: {:?}]: cycle detected: {:?}",
+                dag.saga_name(),
+                saga_id,
+                cycle
+            )
+        })?;
         let node_saga_start = {
             let mut node_saga_start = BTreeMap::new();
             for node_index in &nodes_sorted {

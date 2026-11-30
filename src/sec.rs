@@ -1800,6 +1800,111 @@ mod test {
         assert_eq!(context.get_count("undo_n2"), 0);
     }
 
+    #[tokio::test]
+    async fn test_saga_resume_rejects_cyclic_dag() {
+        let log = new_log();
+        let sec = new_sec(&log);
+        let (registry, dag) = make_test_saga();
+        let saga_id = SagaId::new_v4();
+        let context = Arc::new(TestContext::new());
+
+        let mut dag_json = serde_json::to_value(&*dag).unwrap();
+        let start_node = dag_json["start_node"].clone();
+        let end_node = dag_json["end_node"].clone();
+        dag_json["graph"]["edges"]
+            .as_array_mut()
+            .expect("serialized graph should contain an edge array")
+            .push(serde_json::json!([end_node, start_node, null]));
+
+        let error = sec
+            .saga_resume(saga_id, context, dag_json, registry, vec![])
+            .await
+            .err()
+            .expect("resuming a cyclic saga should fail");
+
+        let message = error.to_string();
+        assert!(message.contains("invalid DAG"));
+        assert!(message.contains("test-saga"));
+        assert!(message.contains(&saga_id.to_string()));
+        assert!(message.contains("cycle detected"));
+
+        // A malformed saga should return an error without stopping the SEC.
+        assert!(sec
+            .saga_list(None, NonZeroU32::new(1).unwrap())
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_saga_resume_rejects_multiple_final_nodes() {
+        let log = new_log();
+        let sec = new_sec(&log);
+        let (registry, dag) = make_test_saga();
+        let saga_id = SagaId::new_v4();
+        let context = Arc::new(TestContext::new());
+
+        let n1 = serde_json::json!(dag.get_index("n1_out").unwrap().index());
+        let n2 = serde_json::json!(dag.get_index("n2_out").unwrap().index());
+        let mut dag_json = serde_json::to_value(&*dag).unwrap();
+        let start_node = dag_json["start_node"].clone();
+        let end_node = dag_json["end_node"].clone();
+        let edges = dag_json["graph"]["edges"]
+            .as_array_mut()
+            .expect("serialized graph should contain an edge array");
+
+        // Turn the sequential actions into two parallel final nodes, both
+        // connected to the synthetic end node.
+        edges.retain(|edge| edge[0] != n1 || edge[1] != n2);
+        edges.push(serde_json::json!([start_node, n2, null]));
+        edges.push(serde_json::json!([n1, end_node, null]));
+
+        let error = sec
+            .saga_resume(saga_id, context, dag_json, registry, vec![])
+            .await
+            .err()
+            .expect("resuming a saga with multiple final nodes should fail");
+
+        let message = format!("{:#}", error);
+        assert!(message.contains("expected saga to end with exactly one node"));
+
+        // A malformed saga should return an error without stopping the SEC.
+        assert!(sec
+            .saga_list(None, NonZeroU32::new(1).unwrap())
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_saga_resume_rejects_no_final_node() {
+        let log = new_log();
+        let sec = new_sec(&log);
+        let (registry, dag) = make_test_saga();
+        let saga_id = SagaId::new_v4();
+        let context = Arc::new(TestContext::new());
+
+        let mut dag_json = serde_json::to_value(&*dag).unwrap();
+        let end_node = dag_json["end_node"].clone();
+        dag_json["graph"]["edges"]
+            .as_array_mut()
+            .expect("serialized graph should contain an edge array")
+            .retain(|edge| edge[1] != end_node);
+
+        let error = sec
+            .saga_resume(saga_id, context, dag_json, registry, vec![])
+            .await
+            .err()
+            .expect("resuming a saga with no final node should fail");
+
+        let message = format!("{:#}", error);
+        assert!(message.contains("expected saga to end with exactly one node"));
+
+        // A malformed saga should return an error without stopping the SEC.
+        assert!(sec
+            .saga_list(None, NonZeroU32::new(1).unwrap())
+            .await
+            .is_empty());
+    }
+
     // Tests that at *most* one of create + resume should be used for a saga,
     // or else the saga executor throws an error.
     #[tokio::test]
