@@ -998,6 +998,30 @@ mod test {
     }
 
     #[test]
+    fn test_saga_dag_iterator_nested_subsaga_exact_size() {
+        let mut subsaga_builder =
+            DagBuilder::new(SagaName::new("test-subsaga"));
+        subsaga_builder
+            .append(Node::constant("first", serde_json::Value::Null));
+        subsaga_builder.append(Node::constant("last", serde_json::Value::Null));
+        let subsaga = subsaga_builder.build().expect("valid subsaga DAG");
+
+        let mut builder = DagBuilder::new(SagaName::new("test-saga"));
+        builder.append(Node::constant("params", serde_json::Value::Null));
+        builder.append(Node::subsaga("nested", subsaga, "params"));
+        let dag = crate::SagaDag::new(
+            builder.build().expect("valid DAG"),
+            serde_json::Value::Null,
+        );
+
+        let nodes = dag.get_nodes();
+        assert_eq!(nodes.len(), 4);
+        let node_names: Vec<String> =
+            nodes.map(|node| node.name().as_ref().to_string()).collect();
+        assert_eq!(node_names, ["params", "first", "last", "nested"]);
+    }
+
+    #[test]
     fn test_builder_bad_output_nodes() {
         // error case: totally empty DAG
         let builder = DagBuilder::new(SagaName::new("test-saga"));
