@@ -428,18 +428,27 @@ impl<'a> Iterator for SagaDagIterator<'a> {
         while let Some(node) = self.dag.get(self.index) {
             let index = self.index;
             self.index = NodeIndex::new(self.index.index() + 1);
-            match node {
-                InternalNode::Action { .. }
-                | InternalNode::Constant { .. }
-                | InternalNode::SubsagaEnd { .. } => {
-                    return Some(NodeEntry { internal: node, index })
-                }
-                _ => (),
+            if node.node_name().is_some() {
+                return Some(NodeEntry { internal: node, index });
             }
         }
         None
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let mut index = self.index;
+        let mut count = 0;
+        while let Some(node) = self.dag.get(index) {
+            if node.node_name().is_some() {
+                count += 1;
+            }
+            index = NodeIndex::new(index.index() + 1);
+        }
+        (count, Some(count))
+    }
 }
+
+impl ExactSizeIterator for SagaDagIterator<'_> {}
 
 impl SagaDag {
     /// Make a [`SagaDag`] from the given DAG and input parameters
@@ -978,10 +987,12 @@ mod test {
         );
 
         let mut nodes = dag.get_nodes();
+        assert_eq!(nodes.len(), 1);
 
         let node = nodes.next().unwrap();
         assert_eq!("a", node.name().as_ref());
         assert_eq!("(constant = null)", node.label());
+        assert_eq!(nodes.len(), 0);
 
         assert!(nodes.next().is_none());
     }
