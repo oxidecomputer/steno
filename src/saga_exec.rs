@@ -1922,6 +1922,7 @@ impl SagaExecStatus {
                         "(parallel actions):\n",
                     )?;
                 }
+                PrintOrderEntry::ParallelEnd { .. } => {}
             }
         }
 
@@ -1987,6 +1988,7 @@ enum PrintOrderEntry {
     // so this is just to help with labeling and testing
     Parallel { indent_level: usize },
     Node { idx: NodeIndex, indent_level: usize },
+    ParallelEnd { indent_level: usize },
 }
 
 impl PrintOrderEntry {
@@ -2163,6 +2165,9 @@ impl<'a> PrintOrderer<'a> {
                 // This is the last parallel node
                 self.indent_level -= 1;
                 self.stack.pop();
+                self.output.push(PrintOrderEntry::ParallelEnd {
+                    indent_level: self.indent_level,
+                });
             }
         }
         false
@@ -2507,6 +2512,7 @@ mod test {
                     )
                     .unwrap();
                 }
+                PrintOrderEntry::ParallelEnd { .. } => {}
             }
         }
         out
@@ -2564,19 +2570,19 @@ mod test {
         let orderer = PrintOrderer::new(&saga_dag);
         let entries = orderer.print_order();
 
-        // start, end, 4 constant nodes, a parallel entry
-        assert_eq!(7, entries.len());
+        // start, end, 4 constant nodes, a parallel entry and parallel end
+        assert_eq!(8, entries.len());
 
         let mut actual_indexes = Vec::new();
         // Ensure the order is what we expect
-        for i in 0..7 {
+        for i in 0..8 {
             match entries[i] {
                 PrintOrderEntry::Node { idx, indent_level } => match i {
                     0 => {
                         assert_eq!(indent_level, 0);
                         assert!(is_start_node(idx, &saga_dag));
                     }
-                    1 | 5 => {
+                    1 | 6 => {
                         // This is a constant node, so push its index
                         assert_eq!(indent_level, 0);
                         actual_indexes.push(idx);
@@ -2586,7 +2592,7 @@ mod test {
                         assert_eq!(indent_level, 1);
                         actual_indexes.push(idx);
                     }
-                    6 => {
+                    7 => {
                         assert_eq!(indent_level, 0);
                         assert!(is_end_node(idx, &saga_dag));
                     }
@@ -2598,6 +2604,10 @@ mod test {
                     assert_eq!(2, i);
                     // The parallel entry itself is not indented
                     assert_eq!(indent_level, 0);
+                }
+                PrintOrderEntry::ParallelEnd { indent_level } => {
+                    assert_eq!(5, i);
+                    assert_eq!(indent_level, 0)
                 }
             }
         }
@@ -3028,10 +3038,6 @@ mod proptests {
         Subsaga,
     }
 
-    fn num_ancestors(dag: &SagaDag, idx: NodeIndex) -> usize {
-        dag.graph.edges_directed(idx, Direction::Incoming).count()
-    }
-
     // Pick a child of a node and see how many ancestors it has.
     //
     // If there is only one ancestor, it must be from the current node,
@@ -3080,73 +3086,18 @@ mod proptests {
                         }
                         InternalNode::Constant { .. } => {
                             let parallel = appended_in_parallel(dag, *idx);
-                            if *indent_level == 0 && indent_stack.is_empty() {
-                                // We are at the top level, and not in a
-                                // parallel node.
-                                prop_assert!(!parallel);
-                                continue;
-                            }
-                            if indent_stack.len() == *indent_level {
-                                // This node is part of a subsaga or is a
-                                // parallel node.
-                                if let &IndentStackEntry::Subsaga =
-                                    indent_stack.last().unwrap()
-                                {
+                            prop_assert_eq!(indent_stack.len(), *indent_level);
+                            match indent_stack.last() {
+                                Some(IndentStackEntry::Subsaga) | None => {
                                     prop_assert!(!parallel);
-                                } else {
+                                }
+                                Some(IndentStackEntry::Parallel) => {
                                     prop_assert!(parallel);
                                 }
-                            } else {
-                                // This is the first node after all the
-                                // parallel nodes. We don't explicitly track
-                                // this in the print order.
-                                //
-                                // It can only be a de-indent
-                                prop_assert_eq!(
-                                    indent_stack.len() - 1,
-                                    *indent_level
-                                );
-                                // The last indent had to be a parallel indent
-                                prop_assert_eq!(
-                                    &IndentStackEntry::Parallel,
-                                    indent_stack.last().unwrap()
-                                );
-                                // This node was not appended in parallel
-                                prop_assert!(!parallel);
-
-                                // This node has multiple ancestors, meaning
-                                // that its parents were appended in parallel
-                                prop_assert!(num_ancestors(dag, *idx) > 1);
-
-                                // We need to pop the stack to get back in sync
-                                // with the Dag
-                                indent_stack.pop();
                             }
                         }
                         InternalNode::SubsagaStart { .. } => {
-                            // We must compensate for not having an explicit
-                            // end of parallel entry in the PrintOutput
-                            if indent_stack.len() != *indent_level {
-                                prop_assert_eq!(
-                                    indent_stack.len() - 1,
-                                    *indent_level
-                                );
-
-                                // This node has multiple ancestors, meaning
-                                // that its parents were appended in parallel
-                                prop_assert!(num_ancestors(dag, *idx) > 1);
-
-                                prop_assert_eq!(
-                                    &IndentStackEntry::Parallel,
-                                    indent_stack.last().unwrap()
-                                );
-                                // The last parallel node has already been seen
-                                // in the
-                                // print output, because the indent_level has
-                                // been reduced.
-                                // Pop the stack to compensate.
-                                indent_stack.pop();
-                            }
+                            prop_assert_eq!(indent_stack.len(), *indent_level);
                             indent_stack.push(IndentStackEntry::Subsaga);
                         }
                         InternalNode::SubsagaEnd { .. } => {
@@ -3169,35 +3120,27 @@ mod proptests {
                     }
                 }
                 PrintOrderEntry::Parallel { indent_level } => {
-                    // Two append parallel calls can arrive in a row. Since
-                    // we don't keep track of when parallel sections end
-                    // explicitly, we have to check the indent_level to see if
-                    // it matches the stack. This is similar to what we do in
-                    // the `else` clause of `InternalNode::Constant`.
-                    if indent_stack.len() == *indent_level {
-                        if !indent_stack.is_empty() {
-                            // If we are not at the top level, the innermost
-                            // indent must be a subsaga
-                            prop_assert_eq!(
-                                &IndentStackEntry::Subsaga,
-                                indent_stack.last().unwrap()
-                            );
-                        }
-                    } else {
+                    prop_assert_eq!(indent_stack.len(), *indent_level);
+                    if !indent_stack.is_empty() {
+                        // A parallel group can start inside a subsaga, but
+                        // cannot directly nest inside another parallel group.
                         prop_assert_eq!(
-                            &IndentStackEntry::Parallel,
-                            indent_stack.last().unwrap()
+                            indent_stack.last().unwrap(),
+                            &IndentStackEntry::Subsaga
                         );
-                        prop_assert_eq!(indent_stack.len() - 1, *indent_level);
-                        // The last parallel node has already been seen in the
-                        // priint output, because the indent_level has been
-                        // reduced. Pop the stack to compensate.
-                        indent_stack.pop();
                     }
                     indent_stack.push(IndentStackEntry::Parallel);
                 }
+                PrintOrderEntry::ParallelEnd { indent_level } => {
+                    prop_assert_eq!(
+                        indent_stack.pop(),
+                        Some(IndentStackEntry::Parallel)
+                    );
+                    prop_assert_eq!(indent_stack.len(), *indent_level);
+                }
             }
         }
+        prop_assert!(indent_stack.is_empty());
         Ok(())
     }
 
