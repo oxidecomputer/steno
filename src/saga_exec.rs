@@ -2564,35 +2564,36 @@ mod test {
         let mut builder = DagBuilder::new(SagaName::new("test-saga"));
         builder.append(constant("a"));
         builder.append_parallel(vec![constant("b"), constant("c")]);
-        builder.append(constant("d"));
+        builder.append_parallel(vec![constant("d"), constant("e")]);
+        builder.append(constant("f"));
         let dag = builder.build().unwrap();
         let saga_dag = SagaDag::new(dag, serde_json::Value::Null);
         let orderer = PrintOrderer::new(&saga_dag);
         let entries = orderer.print_order();
 
-        // start, end, 4 constant nodes, a parallel entry and parallel end
-        assert_eq!(8, entries.len());
+        // start, end, 6 constant nodes, and two parallel start/end pairs
+        assert_eq!(12, entries.len());
 
         let mut actual_indexes = Vec::new();
         // Ensure the order is what we expect
-        for i in 0..8 {
+        for i in 0..12 {
             match entries[i] {
                 PrintOrderEntry::Node { idx, indent_level } => match i {
                     0 => {
                         assert_eq!(indent_level, 0);
                         assert!(is_start_node(idx, &saga_dag));
                     }
-                    1 | 6 => {
+                    1 | 10 => {
                         // This is a constant node, so push its index
                         assert_eq!(indent_level, 0);
                         actual_indexes.push(idx);
                     }
-                    3..=4 => {
+                    3..=4 | 7..=8 => {
                         // This is a constant node, so push its index
                         assert_eq!(indent_level, 1);
                         actual_indexes.push(idx);
                     }
-                    7 => {
+                    11 => {
                         assert_eq!(indent_level, 0);
                         assert!(is_end_node(idx, &saga_dag));
                     }
@@ -2600,19 +2601,19 @@ mod test {
                 },
 
                 PrintOrderEntry::Parallel { indent_level } => {
-                    // We print a parallel label before indenting
-                    assert_eq!(2, i);
+                    // Parallel entries precede each parallel group.
+                    assert!(i == 2 || i == 6);
                     // The parallel entry itself is not indented
                     assert_eq!(indent_level, 0);
                 }
                 PrintOrderEntry::ParallelEnd { indent_level } => {
-                    assert_eq!(5, i);
+                    assert!(i == 5 || i == 9);
                     assert_eq!(indent_level, 0)
                 }
             }
         }
 
-        let expected_names = vec!["a", "b", "c", "d"];
+        let expected_names = vec!["a", "b", "c", "d", "e", "f"];
         assert!(constant_names_match(
             &expected_names,
             &actual_indexes,
