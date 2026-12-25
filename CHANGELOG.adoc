@@ -15,6 +15,8 @@
 
 https://github.com/oxidecomputer/steno/compare/v0.5.0\...HEAD[Full list of commits]
 
+* https://github.com/oxidecomputer/steno/pull/505[#505] Add `SecClient::saga_inject_hook` method to help with testing sagas that run concurrently
+
 == 0.5.0 (released 2026-10-16)
 
 https://github.com/oxidecomputer/steno/compare/v0.4.1\...v0.5.0[Full list of commits]

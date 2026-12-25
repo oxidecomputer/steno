@@ -292,6 +292,40 @@ impl SecClient {
         .await
     }
 
+    /// Inject an arbitrary async hook to run before or after a saga node's
+    /// action or undo action executes.
+    ///
+    /// Multiple hooks injected at the same `(node_id, point)` run in the order
+    /// they were injected.  Each hook runs once, even if the action itself is
+    /// repeated with [`SecClient::saga_inject_repeat`].  Hooks that run after an
+    /// action or undo action run before its result is recorded.
+    ///
+    /// Should only be used for saga testing.
+    pub async fn saga_inject_hook<F, Fut>(
+        &self,
+        saga_id: SagaId,
+        node_id: NodeIndex,
+        point: InjectedHookPoint,
+        hook: F,
+    ) -> Result<(), anyhow::Error>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.sec_cmd(
+            ack_rx,
+            SecClientMsg::SagaInjectHook {
+                ack_tx,
+                saga_id,
+                node_id,
+                point,
+                hook: InjectedHook::new(hook),
+            },
+        )
+        .await
+    }
+
     /// Shut down the SEC and wait for it to come to rest.
     pub async fn shutdown(mut self) {
         self.shutdown = true;
@@ -455,6 +489,48 @@ pub struct RepeatInjected {
     pub undo: NonZeroU32,
 }
 
+/// Point relative to a saga node's execution at which an injected hook
+/// should run.
+///
+/// Should only be used for saga testing.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub enum InjectedHookPoint {
+    /// Run before the node's forward action executes.
+    BeforeAction,
+    /// Run after the node's forward action finishes, before child nodes can
+    /// begin (or before unwinding starts if the action failed).
+    AfterAction,
+    /// Run before the node's undo action executes.
+    BeforeUndo,
+    /// Run after the node's undo action finishes, before parent nodes can
+    /// begin unwinding.
+    AfterUndo,
+}
+
+pub(crate) struct InjectedHook(
+    Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send + 'static>,
+);
+
+impl InjectedHook {
+    pub(crate) fn new<F, Fut>(hook: F) -> Self
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        InjectedHook(Box::new(move || hook().boxed()))
+    }
+
+    pub(crate) fn run(self) -> BoxFuture<'static, ()> {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for InjectedHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InjectedHook(..)")
+    }
+}
+
 #[derive(Debug)]
 enum ErrorInjected {
     FailAction,
@@ -542,6 +618,20 @@ enum SecClientMsg {
         error_type: ErrorInjected,
     },
 
+    /// Inject an async hook around a specific node's action or undo action
+    SagaInjectHook {
+        /// response channel
+        ack_tx: oneshot::Sender<Result<(), anyhow::Error>>,
+        /// id of saga to modify
+        saga_id: SagaId,
+        /// id of the node to attach the hook to
+        node_id: NodeIndex,
+        /// execution point at which to run the hook
+        point: InjectedHookPoint,
+        /// hook closure to invoke
+        hook: InjectedHook,
+    },
+
     /// Shut down the SEC
     Shutdown,
 }
@@ -580,6 +670,14 @@ impl fmt::Debug for SecClientMsg {
                 .field("saga_id", saga_id)
                 .field("node_Id", node_id)
                 .field("error_type", error_type)
+                .finish(),
+            SecClientMsg::SagaInjectHook {
+                saga_id, node_id, point, ..
+            } => f
+                .debug_struct("SagaInjectHook")
+                .field("saga_id", saga_id)
+                .field("node_id", node_id)
+                .field("point", point)
                 .finish(),
             SecClientMsg::Shutdown { .. } => f.write_str("Shutdown"),
             SecClientMsg::SagaStart { saga_id, .. } => {
@@ -1138,6 +1236,17 @@ impl Sec {
                     ack_tx, saga_id, node_id, error_type,
                 );
             }
+            SecClientMsg::SagaInjectHook {
+                ack_tx,
+                saga_id,
+                node_id,
+                point,
+                hook,
+            } => {
+                self.cmd_saga_inject_hook(
+                    ack_tx, saga_id, node_id, point, hook,
+                );
+            }
             SecClientMsg::Shutdown => self.cmd_shutdown(),
         }
     }
@@ -1358,6 +1467,50 @@ impl Sec {
                     exec.inject_repeat(node_id, repeat).await;
                 }
             }
+            Sec::client_respond(&log, ack_tx, Ok(()));
+            None
+        }
+        .boxed();
+        self.futures.push(fut);
+    }
+
+    fn cmd_saga_inject_hook(
+        &self,
+        ack_tx: oneshot::Sender<Result<(), anyhow::Error>>,
+        saga_id: SagaId,
+        node_id: NodeIndex,
+        point: InjectedHookPoint,
+        hook: InjectedHook,
+    ) {
+        trace!(
+            &self.log,
+            "saga_inject_hook";
+            "saga_id" => %saga_id,
+            "node_id" => ?node_id,
+            "point" => ?point,
+        );
+        let maybe_saga = self.saga_lookup(saga_id);
+        if let Err(e) = maybe_saga {
+            Sec::client_respond(&self.log, ack_tx, Err(e));
+            return;
+        }
+
+        let saga = maybe_saga.unwrap();
+        let exec = match &saga.run_state {
+            SagaRunState::Ready { exec, .. } => Arc::clone(exec),
+            SagaRunState::Running { exec, .. } => Arc::clone(exec),
+            SagaRunState::Done { .. } => {
+                Sec::client_respond(
+                    &self.log,
+                    ack_tx,
+                    Err(anyhow!("saga is not running: {}", saga_id)),
+                );
+                return;
+            }
+        };
+        let log = self.log.new(o!());
+        let fut = async move {
+            exec.inject_hook(node_id, point, hook).await;
             Sec::client_respond(&log, ack_tx, Ok(()));
             None
         }
@@ -2328,5 +2481,387 @@ mod test {
         // The saga was already at rest, so recovery runs nothing.
         assert_eq!(context.get_count("do_node"), 0, "no action should re-run");
         assert_eq!(context.get_count("undo_node"), 0, "no undo should re-run");
+    }
+
+    #[tokio::test]
+    async fn test_saga_inject_hook_action_ordering() {
+        use std::sync::Mutex as StdMutex;
+
+        let log = new_log();
+        let sec = new_sec(&log);
+        let trace: Arc<StdMutex<Vec<&'static str>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+
+        #[derive(Debug)]
+        struct TraceSaga;
+        impl SagaType for TraceSaga {
+            type ExecContextType = Arc<StdMutex<Vec<&'static str>>>;
+        }
+
+        let mut registry = ActionRegistry::<TraceSaga>::new();
+        let a1 = crate::ActionFunc::new_action(
+            "a1",
+            |ctx: crate::ActionContext<TraceSaga>| async move {
+                ctx.user_data().lock().unwrap().push("do_n1");
+                Ok(1i32)
+            },
+            |ctx: crate::ActionContext<TraceSaga>| async move {
+                ctx.user_data().lock().unwrap().push("undo_n1");
+                Ok(())
+            },
+        );
+        let a2 = crate::ActionFunc::new_action(
+            "a2",
+            |ctx: crate::ActionContext<TraceSaga>| async move {
+                ctx.user_data().lock().unwrap().push("do_n2");
+                Ok(2i32)
+            },
+            |ctx: crate::ActionContext<TraceSaga>| async move {
+                ctx.user_data().lock().unwrap().push("undo_n2");
+                Ok(())
+            },
+        );
+        registry.register(Arc::clone(&a1));
+        registry.register(Arc::clone(&a2));
+        let registry = Arc::new(registry);
+
+        let mut builder = crate::DagBuilder::new(crate::SagaName::new("hook"));
+        builder.append(crate::Node::action("n1_out", "n1", a1.as_ref()));
+        builder.append(crate::Node::action("n2_out", "n2", a2.as_ref()));
+        let dag = Arc::new(SagaDag::new(
+            builder.build().unwrap(),
+            serde_json::json!({}),
+        ));
+        let n1 = dag.get_index("n1_out").unwrap();
+        let n2 = dag.get_index("n2_out").unwrap();
+
+        let saga_id = SagaId::new_v4();
+        let saga_future = sec
+            .saga_create(saga_id, Arc::new(Arc::clone(&trace)), dag, registry)
+            .await
+            .expect("failed to create saga");
+
+        for (node, point, label) in [
+            (n1, InjectedHookPoint::BeforeAction, "before_n1_first"),
+            (n1, InjectedHookPoint::BeforeAction, "before_n1_second"),
+            (n1, InjectedHookPoint::AfterAction, "after_n1"),
+            (n2, InjectedHookPoint::BeforeAction, "before_n2"),
+            (n2, InjectedHookPoint::AfterAction, "after_n2"),
+        ] {
+            let t = Arc::clone(&trace);
+            sec.saga_inject_hook(saga_id, node, point, move || async move {
+                t.lock().unwrap().push(label);
+            })
+            .await
+            .expect("failed to inject hook");
+        }
+
+        sec.saga_start(saga_id).await.expect("failed to start saga");
+        let result = saga_future.await;
+        result.kind.expect("saga should succeed");
+
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec![
+                "before_n1_first",
+                "before_n1_second",
+                "do_n1",
+                "after_n1",
+                "before_n2",
+                "do_n2",
+                "after_n2",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_saga_inject_hook_undo_ordering() {
+        use std::sync::Mutex as StdMutex;
+
+        let log = new_log();
+        let sec = new_sec(&log);
+        let trace: Arc<StdMutex<Vec<&'static str>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+
+        #[derive(Debug)]
+        struct TraceSaga;
+        impl SagaType for TraceSaga {
+            type ExecContextType = Arc<StdMutex<Vec<&'static str>>>;
+        }
+
+        let mut registry = ActionRegistry::<TraceSaga>::new();
+        let a1 = crate::ActionFunc::new_action(
+            "a1",
+            |ctx: crate::ActionContext<TraceSaga>| async move {
+                ctx.user_data().lock().unwrap().push("do_n1");
+                Ok(1i32)
+            },
+            |ctx: crate::ActionContext<TraceSaga>| async move {
+                ctx.user_data().lock().unwrap().push("undo_n1");
+                Ok(())
+            },
+        );
+        let a2 = crate::ActionFunc::new_action(
+            "a2",
+            |_ctx: crate::ActionContext<TraceSaga>| async move { Ok(2i32) },
+            |_ctx: crate::ActionContext<TraceSaga>| async move { Ok(()) },
+        );
+        registry.register(Arc::clone(&a1));
+        registry.register(Arc::clone(&a2));
+        let registry = Arc::new(registry);
+
+        let mut builder = crate::DagBuilder::new(crate::SagaName::new("hook"));
+        builder.append(crate::Node::action("n1_out", "n1", a1.as_ref()));
+        builder.append(crate::Node::action("n2_out", "n2", a2.as_ref()));
+        let dag = Arc::new(SagaDag::new(
+            builder.build().unwrap(),
+            serde_json::json!({}),
+        ));
+        let n1 = dag.get_index("n1_out").unwrap();
+        let n2 = dag.get_index("n2_out").unwrap();
+
+        let saga_id = SagaId::new_v4();
+        let saga_future = sec
+            .saga_create(saga_id, Arc::new(Arc::clone(&trace)), dag, registry)
+            .await
+            .expect("failed to create saga");
+
+        sec.saga_inject_error(saga_id, n2)
+            .await
+            .expect("failed to inject error");
+        for (node, point, label) in [
+            (n2, InjectedHookPoint::BeforeAction, "before_n2"),
+            (n2, InjectedHookPoint::AfterAction, "after_n2"),
+            (n1, InjectedHookPoint::BeforeUndo, "before_undo_n1"),
+            (n1, InjectedHookPoint::AfterUndo, "after_undo_n1"),
+        ] {
+            let t = Arc::clone(&trace);
+            sec.saga_inject_hook(saga_id, node, point, move || async move {
+                t.lock().unwrap().push(label);
+            })
+            .await
+            .expect("failed to inject hook");
+        }
+
+        sec.saga_start(saga_id).await.expect("failed to start saga");
+        let result = saga_future.await;
+        result.kind.expect_err("saga should fail at n2");
+
+        assert_eq!(
+            *trace.lock().unwrap(),
+            vec![
+                "do_n1",
+                "before_n2",
+                "after_n2",
+                "before_undo_n1",
+                "undo_n1",
+                "after_undo_n1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_saga_inject_hook_interleave_concurrent_saga() {
+        use std::sync::atomic::AtomicU32;
+        use std::sync::atomic::Ordering;
+
+        let log = new_log();
+        let sec = new_sec(&log);
+        let shared_state = Arc::new(AtomicU32::new(0));
+
+        #[derive(Debug)]
+        struct RaceSaga;
+        impl SagaType for RaceSaga {
+            type ExecContextType = AtomicU32;
+        }
+
+        let mut registry = ActionRegistry::<RaceSaga>::new();
+        let step1 = crate::ActionFunc::new_action(
+            "step1",
+            |ctx: crate::ActionContext<RaceSaga>| async move {
+                ctx.user_data().fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_ctx: crate::ActionContext<RaceSaga>| async move { Ok(()) },
+        );
+        let step2 = crate::ActionFunc::new_action(
+            "step2",
+            |ctx: crate::ActionContext<RaceSaga>| async move {
+                Ok(ctx.user_data().load(Ordering::SeqCst))
+            },
+            |_ctx: crate::ActionContext<RaceSaga>| async move { Ok(()) },
+        );
+        registry.register(Arc::clone(&step1));
+        registry.register(Arc::clone(&step2));
+        let registry = Arc::new(registry);
+
+        let mut builder = crate::DagBuilder::new(crate::SagaName::new("race"));
+        builder.append(crate::Node::action("s1", "step1", step1.as_ref()));
+        builder.append(crate::Node::action("s2", "step2", step2.as_ref()));
+        let dag = Arc::new(SagaDag::new(
+            builder.build().unwrap(),
+            serde_json::json!({}),
+        ));
+        let s2_node = dag.get_index("s2").unwrap();
+
+        let saga1_id = SagaId::new_v4();
+        let saga1_future = sec
+            .saga_create(
+                saga1_id,
+                Arc::clone(&shared_state),
+                Arc::clone(&dag),
+                Arc::clone(&registry),
+            )
+            .await
+            .expect("failed to create saga 1");
+
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        sec.saga_inject_hook(
+            saga1_id,
+            s2_node,
+            InjectedHookPoint::BeforeAction,
+            move || async move {
+                reached_tx.send(()).expect("test waiting for hook");
+                release_rx.await.expect("test releasing hook");
+            },
+        )
+        .await
+        .expect("failed to inject hook");
+
+        sec.saga_start(saga1_id).await.expect("failed to start saga 1");
+        reached_rx.await.expect("saga 1 should reach s2 hook");
+
+        // While saga 1 is paused between s1 and s2, run a second competing saga
+        // on the same SEC (verifying no live_state/SEC deadlock) and mutate the
+        // shared state before releasing saga 1.
+        let view = sec
+            .saga_get(saga1_id)
+            .await
+            .expect("saga_get must not deadlock while hook is paused");
+        assert!(matches!(view.state, SagaStateView::Running { .. }));
+
+        let saga2_id = SagaId::new_v4();
+        let saga2_future = sec
+            .saga_create(saga2_id, Arc::clone(&shared_state), dag, registry)
+            .await
+            .expect("failed to create saga 2");
+        sec.saga_start(saga2_id).await.expect("failed to start saga 2");
+        let saga2_out = saga2_future
+            .await
+            .kind
+            .expect("saga 2 should succeed")
+            .saga_output::<u32>()
+            .unwrap();
+        assert_eq!(saga2_out, 2);
+
+        // External mutation on top of saga 2 before saga 1 resumes step 2.
+        shared_state.fetch_add(10, Ordering::SeqCst);
+        release_tx.send(()).expect("release saga 1");
+
+        let saga1_out = saga1_future
+            .await
+            .kind
+            .expect("saga 1 should succeed")
+            .saga_output::<u32>()
+            .unwrap();
+        assert_eq!(saga1_out, 12);
+    }
+
+    #[tokio::test]
+    async fn test_saga_inject_hook_with_repeat() {
+        use std::sync::atomic::AtomicU32;
+        use std::sync::atomic::Ordering;
+
+        let log = new_log();
+        let sec = new_sec(&log);
+        let (registry, dag) = make_test_saga();
+        let saga_id = SagaId::new_v4();
+        let context = Arc::new(TestContext::new());
+        let saga_future = sec
+            .saga_create(saga_id, Arc::clone(&context), dag, registry)
+            .await
+            .expect("failed to create saga");
+
+        let before_count = Arc::new(AtomicU32::new(0));
+        let after_count = Arc::new(AtomicU32::new(0));
+        let bc = Arc::clone(&before_count);
+        let ac = Arc::clone(&after_count);
+
+        sec.saga_inject_repeat(
+            saga_id,
+            NodeIndex::new(0),
+            RepeatInjected {
+                action: NonZeroU32::new(3).unwrap(),
+                undo: NonZeroU32::new(1).unwrap(),
+            },
+        )
+        .await
+        .expect("failed to inject repeat");
+        sec.saga_inject_hook(
+            saga_id,
+            NodeIndex::new(0),
+            InjectedHookPoint::BeforeAction,
+            move || async move {
+                bc.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .expect("failed to inject before hook");
+        sec.saga_inject_hook(
+            saga_id,
+            NodeIndex::new(0),
+            InjectedHookPoint::AfterAction,
+            move || async move {
+                ac.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .expect("failed to inject after hook");
+
+        sec.saga_start(saga_id).await.expect("failed to start saga");
+        saga_future.await.kind.expect("saga should succeed");
+
+        assert_eq!(context.get_count("do_n1"), 3);
+        assert_eq!(before_count.load(Ordering::SeqCst), 1);
+        assert_eq!(after_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_saga_inject_hook_errors_on_missing_or_done_saga() {
+        let log = new_log();
+        let sec = new_sec(&log);
+
+        let err = sec
+            .saga_inject_hook(
+                SagaId::new_v4(),
+                NodeIndex::new(0),
+                InjectedHookPoint::BeforeAction,
+                || async {},
+            )
+            .await
+            .expect_err("injecting hook on missing saga should fail");
+        assert!(err.to_string().contains("no such saga"));
+
+        let (registry, dag) = make_test_saga();
+        let saga_id = SagaId::new_v4();
+        let context = Arc::new(TestContext::new());
+        let saga_future = sec
+            .saga_create(saga_id, context, dag, registry)
+            .await
+            .expect("failed to create saga");
+        sec.saga_start(saga_id).await.expect("failed to start saga");
+        saga_future.await.kind.expect("saga should succeed");
+
+        let err = sec
+            .saga_inject_hook(
+                saga_id,
+                NodeIndex::new(0),
+                InjectedHookPoint::BeforeAction,
+                || async {},
+            )
+            .await
+            .expect_err("injecting hook on finished saga should fail");
+        assert!(err.to_string().contains("saga is not running"));
     }
 }

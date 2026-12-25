@@ -16,6 +16,8 @@ use crate::saga_action_generic::ActionInjectError;
 use crate::saga_log::SagaNodeEventKind;
 use crate::saga_log::SagaNodeEventType;
 use crate::saga_log::SagaNodeLoadStatus;
+use crate::sec::InjectedHook;
+use crate::sec::InjectedHookPoint;
 use crate::sec::RepeatInjected;
 use crate::sec::SecExecClient;
 use crate::ActionRegistry;
@@ -457,6 +459,7 @@ impl<UserType: SagaType> SagaExecutor<UserType> {
             injected_errors: BTreeSet::new(),
             injected_undo_errors: BTreeSet::new(),
             injected_repeats: BTreeMap::new(),
+            injected_hooks: BTreeMap::new(),
             #[cfg(test)]
             injected_task_exit_pauses: BTreeMap::new(),
             sec_hdl,
@@ -935,6 +938,22 @@ impl<UserType: SagaType> SagaExecutor<UserType> {
         live_state.injected_repeats.insert(node_id, repeat);
     }
 
+    /// Injects an async hook to run before or after a node's action or undo
+    /// action executes.
+    pub(crate) async fn inject_hook(
+        &self,
+        node_id: NodeIndex,
+        point: InjectedHookPoint,
+        hook: InjectedHook,
+    ) {
+        let mut live_state = self.live_state.lock().await;
+        live_state
+            .injected_hooks
+            .entry((node_id, point))
+            .or_default()
+            .push(hook);
+    }
+
     /// Simulates a pause in the worker task after a node's completion is
     /// recorded in both the in-memory and durable logs, but before it is
     /// finished.
@@ -1245,6 +1264,13 @@ impl<UserType: SagaType> SagaExecutor<UserType> {
             }
         }
 
+        run_injected_hooks(
+            &task_params.live_state,
+            node_id,
+            InjectedHookPoint::BeforeAction,
+        )
+        .await;
+
         let make_action_context = || ActionContext {
             ancestor_tree: Arc::clone(&task_params.ancestor_tree),
             saga_params: Arc::clone(&task_params.saga_params),
@@ -1260,6 +1286,13 @@ impl<UserType: SagaType> SagaExecutor<UserType> {
                 result = task_params.action.do_it(make_action_context()).await;
             }
         }
+
+        run_injected_hooks(
+            &task_params.live_state,
+            node_id,
+            InjectedHookPoint::AfterAction,
+        )
+        .await;
 
         let node: Box<dyn SagaNodeRest<UserType>> = match result {
             Ok(output) => {
@@ -1304,6 +1337,13 @@ impl<UserType: SagaType> SagaExecutor<UserType> {
             }
         }
 
+        run_injected_hooks(
+            &task_params.live_state,
+            node_id,
+            InjectedHookPoint::BeforeUndo,
+        )
+        .await;
+
         let make_action_context = || ActionContext {
             ancestor_tree: Arc::clone(&task_params.ancestor_tree),
             saga_params: Arc::clone(&task_params.saga_params),
@@ -1324,6 +1364,13 @@ impl<UserType: SagaType> SagaExecutor<UserType> {
                     .with_context(|| format!("undo action attempt {}", i + 1))
             })
             .await;
+
+        run_injected_hooks(
+            &task_params.live_state,
+            node_id,
+            InjectedHookPoint::AfterUndo,
+        )
+        .await;
 
         if let Err(error) = undo_error {
             let node = Box::new(SagaNode {
@@ -1590,6 +1637,9 @@ struct SagaExecLiveState {
 
     /// Injected actions which should be called repeatedly
     injected_repeats: BTreeMap<NodeIndex, RepeatInjected>,
+
+    /// Injected async hooks to run before or after a node's action or undo
+    injected_hooks: BTreeMap<(NodeIndex, InjectedHookPoint), Vec<InjectedHook>>,
 
     /// Injected pauses for worker tasks, after completion is reported but
     /// before the task exits.
@@ -2354,6 +2404,22 @@ async fn record_now(
     live_state.sec_hdl.record(event).await;
 }
 
+/// Runs any injected hooks registered for `(node_id, point)` in insertion
+/// order without holding `live_state` across `.await`.
+async fn run_injected_hooks(
+    live_state: &Mutex<SagaExecLiveState>,
+    node_id: NodeIndex,
+    point: InjectedHookPoint,
+) {
+    let hooks =
+        live_state.lock().await.injected_hooks.remove(&(node_id, point));
+    if let Some(hooks) = hooks {
+        for hook in hooks {
+            hook.run().await;
+        }
+    }
+}
+
 /// Consumer's handle for querying and controlling the execution of a single
 /// saga
 pub trait SagaExecManager: fmt::Debug + Send + Sync {
@@ -2393,6 +2459,15 @@ pub trait SagaExecManager: fmt::Debug + Send + Sync {
         node_id: NodeIndex,
         repeat: RepeatInjected,
     ) -> BoxFuture<'_, ()>;
+
+    /// Injects an async hook to run before or after a node's action or undo
+    /// action executes.
+    fn inject_hook(
+        &self,
+        node_id: NodeIndex,
+        point: InjectedHookPoint,
+        hook: InjectedHook,
+    ) -> BoxFuture<'_, ()>;
 }
 
 impl<T> SagaExecManager for SagaExecutor<T>
@@ -2425,6 +2500,15 @@ where
         repeat: RepeatInjected,
     ) -> BoxFuture<'_, ()> {
         self.inject_repeat(node_id, repeat).boxed()
+    }
+
+    fn inject_hook(
+        &self,
+        node_id: NodeIndex,
+        point: InjectedHookPoint,
+        hook: InjectedHook,
+    ) -> BoxFuture<'_, ()> {
+        self.inject_hook(node_id, point, hook).boxed()
     }
 }
 
