@@ -296,7 +296,9 @@ impl SecClient {
     /// action or undo action executes.
     ///
     /// Multiple hooks injected at the same `(node_id, point)` run in the order
-    /// they were injected.
+    /// they were injected.  Each hook runs once, even if the action itself is
+    /// repeated with [`SecClient::saga_inject_repeat`].  Hooks that run after an
+    /// action or undo action run before its result is recorded.
     ///
     /// Should only be used for saga testing.
     pub async fn saga_inject_hook<F, Fut>(
